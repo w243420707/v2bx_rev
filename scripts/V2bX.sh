@@ -955,8 +955,8 @@ CHAIN_PY="/etc/V2bX/chain_apply.py"
 CHAIN_LOCK="/var/lock/V2bX-chain.lock"
 CHAIN_CRON_TAG="V2bX-chain-sync"
 CHAIN_DEFAULT_URL="https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/all.txt"
-CHAIN_PICK=45
-CHAIN_PER_SCHEME=15
+CHAIN_PICK=90
+CHAIN_PER_SCHEME=10
 
 chain_conf_get() {
     [[ -f "$CHAIN_CONF" ]] || return 1
@@ -991,21 +991,32 @@ chain_ensure_python() {
 
 chain_write_py() {
     mkdir -p /etc/V2bX 2>/dev/null
+    command -v python3 >/dev/null 2>&1 || {
+        echo -e "${red}缺少 python3，无法生成解析器${plain}"
+        return 1
+    }
+    local prev=""
+    if [[ -f "$CHAIN_PY" ]]; then
+        prev=$(mktemp)
+        cp -p "$CHAIN_PY" "$prev" 2>/dev/null
+    fi
     cat <<'CHAIN_PY_EOF' > "$CHAIN_PY"
 #!/usr/bin/env python3
-"""V2bX 链式代理配置器。
+"""V2bX 链式代理配置器（全协议版）。
 
-把代理列表转成 sing-box 出站并注入 sing_origin.json：
+把代理列表 / 节点分享链接转成 sing-box 出站并注入 sing_origin.json：
 只增删 tag 以 chain- 开头的出站、以及 outbound 指向它们的规则，
 其余键原样保留，重复执行结果一致。
 """
 
 import argparse
+import base64
 import ipaddress
 import json
 import re
 import sys
-from urllib.parse import unquote
+from collections import Counter
+from urllib.parse import parse_qs, unquote, urlsplit
 
 CHAIN_PREFIX = "chain-"
 AUTO_TAG = "chain-auto"
@@ -1021,22 +1032,606 @@ LINE_RE = re.compile(
     r"(?:[/?#]\S*)?$"
 )
 
-SCHEME_TYPE = {
-    "http": "http",
-    "https": "https",
+# 分享链接（不含 http/https，避免把订阅地址、官网链接当成代理抓进来）
+LINK_RE = re.compile(
+    r"(?i)\b(?:vmess|vless|ss|trojan|socks(?:5h|5|4a|4)?|"
+    r"hysteria2|hy2|tuic|anytls|"
+    r"ssr|naive|wireguard|wg|ssh|tor|shadowtls|hysteria)://[^\s<>'\"]+"
+)
+
+SCHEME_ALIAS = {
+    "vmess": "vmess",
+    "vless": "vless",
+    "ss": "ss",
+    "trojan": "trojan",
     "socks": "socks5",
     "socks5": "socks5",
     "socks5h": "socks5",
     "socks4": "socks4",
     "socks4a": "socks4a",
+    "hysteria2": "hysteria2",
+    "hy2": "hysteria2",
+    "tuic": "tuic",
+    "anytls": "anytls",
 }
-# 同一个 ip:port 出现多种协议时保留能力最强的那个
-PRIORITY = {"socks5": 5, "socks4a": 4, "socks4": 3, "https": 2, "http": 1}
-# socks4 / http 出站不支持 UDP；socks4 默认会声明支持，必须显式收紧到 tcp
-TCP_ONLY = {"socks4", "socks4a", "http", "https"}
 
+# 匹配到但明确跳过：写进配置会让 V2bX 启动失败
+SKIP_REASONS = {
+    "ssr": "sing-box 1.6 起已移除 shadowsocksr",
+    "naive": "本版未编译 naive 出站",
+    "wireguard": "需预置密钥对，公开链接不含",
+    "ssh": "需登录凭据与动态转发",
+    "tor": "需外部 tor 进程，且无 server/port",
+    "shadowtls": "仅伪装层，必须搭配内层出站",
+    "hysteria": "旧版协议，无可靠分享链接",
+}
+SKIP_ALIAS = {"wg": "wireguard"}
+
+# 匿名代理：同 host:port 多协议时保留能力最强的那个
+ANON_SCHEMES = {"http", "https", "socks4", "socks4a", "socks5"}
+PRIORITY = {
+    "socks5": 5, "socks4a": 4, "socks4": 3, "https": 2, "http": 1,
+    "vmess": 6, "vless": 6, "trojan": 6, "ss": 6,
+    "hysteria2": 6, "tuic": 6, "anytls": 6,
+}
+
+# sing-box 1.13 出站字段白名单：未知字段会让 json.UnmarshalExtendedContext 报错
+COMMON_KEYS = {"tag", "type", "server", "server_port", "domain_resolver"}
+TYPE_KEYS = {
+    "http": {"username", "password", "tls", "path", "headers"},
+    "socks": {"version", "username", "password", "network", "udp_over_tcp"},
+    "vmess": {"uuid", "security", "alter_id", "network", "tls", "transport",
+              "packet_encoding", "multiplex", "global_padding", "authenticated_length"},
+    "vless": {"uuid", "flow", "network", "tls", "transport", "packet_encoding", "multiplex"},
+    "trojan": {"password", "network", "tls", "transport", "multiplex"},
+    "shadowsocks": {"method", "password", "plugin", "plugin_opts", "network",
+                    "udp_over_tcp", "multiplex"},
+    "hysteria2": {"server_ports", "hop_interval", "up_mbps", "down_mbps", "obfs",
+                  "password", "network", "tls", "brutal_debug"},
+    "tuic": {"uuid", "password", "congestion_control", "udp_relay_mode",
+             "udp_over_stream", "zero_rtt_handshake", "heartbeat", "network", "tls"},
+    "anytls": {"password", "idle_session_check_interval", "idle_session_timeout",
+               "min_idle_session", "tls"},
+}
+TLS_KEYS = {"enabled", "server_name", "insecure", "alpn", "utls", "reality", "ech"}
+UTLS_KEYS = {"enabled", "fingerprint"}
+REALITY_KEYS = {"enabled", "public_key", "short_id"}
+TRANSPORT_KEYS = {"type", "path", "headers", "host", "method", "service_name",
+                  "max_early_data", "early_data_header_name", "idle_timeout",
+                  "ping_timeout", "permit_without_stream"}
+OBFS_KEYS = {"type", "password"}
+VMESS_SECURITY = {"auto", "none", "zero", "aes-128-gcm", "chacha20-poly1305"}
+VLESS_FLOW = "xtls-rprx-vision"
+TUIC_CC = {"bbr", "cubic", "new_reno"}
+
+
+class ParseError(ValueError):
+    pass
+
+
+# --------------------------------------------------------------------------
+# 基础工具（移植自桌面 parse_nodes.py 的纯标准库部分）
+# --------------------------------------------------------------------------
+
+def decode_base64_text(value):
+    cleaned = re.sub(r"\s+", "", value.strip())
+    cleaned = cleaned.replace("-", "+").replace("_", "/")
+    cleaned += "=" * (-len(cleaned) % 4)
+    try:
+        data = base64.b64decode(cleaned, validate=False)
+    except Exception as exc:
+        raise ParseError("invalid base64: %s" % exc)
+    for encoding in ("utf-8", "utf-8-sig", "gb18030"):
+        try:
+            return data.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return data.decode("utf-8", errors="replace")
+
+
+def is_truthy(value):
+    if isinstance(value, bool):
+        return value
+    if value is None:
+        return False
+    return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def to_int(value, default=0):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def split_csv(value):
+    if not value:
+        return []
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def get_query_value(query, *names):
+    for name in names:
+        values = query.get(name)
+        if values:
+            return values[-1]
+    return ""
+
+
+def split_host_port(value):
+    value = value.strip()
+    if value.startswith("["):
+        end = value.find("]")
+        if end == -1:
+            raise ParseError("invalid IPv6 host")
+        host = value[1:end]
+        rest = value[end + 1:]
+        if not rest.startswith(":"):
+            raise ParseError("missing port")
+        return host, to_int(rest[1:])
+    if ":" not in value:
+        raise ParseError("missing port")
+    host, port = value.rsplit(":", 1)
+    if not host:
+        raise ParseError("missing host")
+    return host, to_int(port)
+
+
+def split_fragment(value):
+    if "#" not in value:
+        return value, ""
+    main, fragment = value.split("#", 1)
+    return main, fragment
+
+
+def split_query(value):
+    if "?" not in value:
+        return value, ""
+    main, query = value.split("?", 1)
+    return main, query
+
+
+def decode_base64_or_plain(value):
+    decoded_value = unquote(value)
+    if ":" in decoded_value:
+        return decoded_value
+    return decode_base64_text(decoded_value)
+
+
+def is_printable_ascii(value):
+    return all(32 <= ord(char) < 127 for char in value)
+
+
+def decode_base64_userinfo(value):
+    if not value or ":" in value:
+        return value
+    token = value.strip()
+    if len(token) < 8 or not re.match(r"^[A-Za-z0-9+/=_-]+$", token):
+        return value
+    try:
+        decoded = decode_base64_text(token)
+    except ParseError:
+        return value
+    if ":" not in decoded or not is_printable_ascii(decoded):
+        return value
+    return decoded
+
+
+def split_socks_credentials(userinfo):
+    if not userinfo:
+        return "", ""
+    decoded = decode_base64_userinfo(unquote(userinfo))
+    username, _, password = decoded.partition(":")
+    return username.strip(), password
+
+
+def restore_base64_body(main):
+    if not main or "@" in main or not re.match(r"^[A-Za-z0-9+/=_-]+$", main):
+        return main
+    try:
+        decoded = decode_base64_text(main)
+    except ParseError:
+        return main
+    if "@" in decoded and is_printable_ascii(decoded):
+        return decoded
+    return main
+
+
+def build_tls(security, server_name="", insecure=None, alpn="",
+              fingerprint="", reality_public_key="", reality_short_id=""):
+    security = (security or "").lower()
+    if security not in {"tls", "reality"}:
+        return None
+    tls = {"enabled": True}
+    if server_name:
+        tls["server_name"] = server_name
+    if is_truthy(insecure):
+        tls["insecure"] = True
+    alpn_values = split_csv(alpn)
+    if alpn_values:
+        tls["alpn"] = alpn_values
+    fingerprint = (fingerprint or "").strip()
+    if fingerprint and fingerprint.lower() != "none":
+        tls["utls"] = {"enabled": True, "fingerprint": fingerprint}
+    if security == "reality" and reality_public_key and reality_short_id:
+        tls["reality"] = {"enabled": True,
+                          "public_key": reality_public_key,
+                          "short_id": reality_short_id}
+    return tls
+
+
+def build_transport(network, host="", path="", header_type="", service_name=""):
+    network = (network or "tcp").lower()
+    header_type = (header_type or "").lower()
+    host = host.strip()
+    path = path.strip()
+    if network in {"ws", "websocket"}:
+        transport = {"type": "ws"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["headers"] = {"Host": host}
+        return transport
+    if network in {"http", "h2"} or (network == "tcp" and header_type == "http"):
+        transport = {"type": "http"}
+        hosts = split_csv(host)
+        if hosts:
+            transport["host"] = hosts
+        if path:
+            transport["path"] = path
+        return transport
+    if network == "grpc":
+        transport = {"type": "grpc"}
+        name = service_name or path.lstrip("/")
+        if name:
+            transport["service_name"] = name
+        return transport
+    if network == "httpupgrade":
+        transport = {"type": "httpupgrade"}
+        if path:
+            transport["path"] = path
+        if host:
+            transport["host"] = host
+        return transport
+    return None
+
+
+def is_ip_literal(host):
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def check_host_port(host, port):
+    host = (host or "").strip().strip("[]")
+    if not host:
+        raise ParseError("missing server")
+    if is_ip_literal(host):
+        if not ipaddress.ip_address(host).is_global:
+            raise ParseError("private address")
+    else:
+        if not re.match(r"^[A-Za-z0-9._\-]+$", host):
+            raise ParseError("invalid host")
+        if host.lower() in {"localhost", "localhost.localdomain"}:
+            raise ParseError("loopback host")
+    if not 1 <= port <= 65535:
+        raise ParseError("port out of range")
+    return host, port
+
+
+def sanitize(outbound):
+    """只保留 sing-box option 里真实存在的键，避免严格解析报错。"""
+    if not isinstance(outbound, dict):
+        return outbound, []
+    if outbound.get("type") in {"urltest", "selector"}:
+        return dict(outbound), []
+    allowed = COMMON_KEYS | TYPE_KEYS.get(outbound.get("type"), set())
+    clean, dropped = {}, []
+    for key, value in outbound.items():
+        if key not in allowed:
+            dropped.append(key)
+            continue
+        if key == "tls" and isinstance(value, dict):
+            value, sub = _filter_named(value, TLS_KEYS)
+            dropped.extend("tls." + item for item in sub)
+            for child, keys in (("utls", UTLS_KEYS), ("reality", REALITY_KEYS)):
+                if isinstance(value.get(child), dict):
+                    value[child], sub = _filter_named(value[child], keys)
+                    dropped.extend("tls.%s.%s" % (child, item) for item in sub)
+        elif key == "transport" and isinstance(value, dict):
+            value, sub = _filter_named(value, TRANSPORT_KEYS)
+            dropped.extend("transport." + item for item in sub)
+        elif key == "obfs" and isinstance(value, dict):
+            value, sub = _filter_named(value, OBFS_KEYS)
+            dropped.extend("obfs." + item for item in sub)
+        clean[key] = value
+    return clean, dropped
+
+
+def _filter_named(value, keys):
+    clean = {}
+    dropped = []
+    for key, item in value.items():
+        if key in keys:
+            clean[key] = item
+        else:
+            dropped.append(key)
+    return clean, dropped
+
+
+# --------------------------------------------------------------------------
+# 各协议解析：返回 item（不含 tag 的 outbound + 元信息）
+# --------------------------------------------------------------------------
+
+def _item(scheme, host, port, outbound, udp=False, cred=""):
+    host, port = check_host_port(host, port)
+    outbound["server"] = host
+    outbound["server_port"] = port
+    # 域名出站必须显式指定解析器，否则 sing-box 无法解析 server 域名
+    if not is_ip_literal(host):
+        outbound["domain_resolver"] = "local"
+    udp = bool(udp)
+    if outbound.get("network") == ["tcp"]:
+        udp = False
+    return {"scheme": scheme, "host": host, "port": port,
+            "outbound": outbound, "udp": udp, "cred": cred}
+
+
+def parse_vmess(link):
+    payload = link.split("://", 1)[1]
+    payload, _fragment = split_fragment(payload)
+    try:
+        data = json.loads(decode_base64_text(payload))
+    except (ValueError, ParseError) as exc:
+        raise ParseError("invalid vmess json: %s" % exc)
+    network = str(data.get("net") or "tcp").lower()
+    security = str(data.get("scy") or "auto").lower()
+    outbound = {
+        "type": "vmess",
+        "uuid": str(data.get("id") or ""),
+        "security": security if security in VMESS_SECURITY else "auto",
+        "alter_id": 0,
+    }
+    if network == "tcp":
+        outbound["network"] = ["tcp"]
+    tls = build_tls(str(data.get("tls") or ""),
+                    server_name=str(data.get("sni") or ""),
+                    insecure=data.get("insecure"),
+                    alpn=str(data.get("alpn") or ""),
+                    fingerprint=str(data.get("fp") or ""))
+    if tls:
+        outbound["tls"] = tls
+    transport = build_transport(
+        network, host=str(data.get("host") or ""),
+        path=str(data.get("path") or ""),
+        header_type=str(data.get("type") or ""))
+    if transport:
+        outbound["transport"] = transport
+    return _item("vmess", str(data.get("add") or ""), to_int(data.get("port")),
+                 outbound, udp=True, cred=outbound["uuid"])
+
+
+def parse_ss(link):
+    rest = link.split("://", 1)[1]
+    main, _fragment = split_fragment(rest)
+    main, query_text = split_query(main)
+    query = parse_qs(query_text, keep_blank_values=True)
+    if "@" in main:
+        userinfo, host_port = main.rsplit("@", 1)
+        method_password = decode_base64_or_plain(userinfo)
+    else:
+        decoded = decode_base64_text(main)
+        if "@" not in decoded:
+            raise ParseError("missing host in shadowsocks link")
+        method_password, host_port = decoded.rsplit("@", 1)
+    if ":" not in method_password:
+        raise ParseError("missing method or password in shadowsocks link")
+    method, password = method_password.split(":", 1)
+    host, port = split_host_port(host_port)
+    outbound = {"type": "shadowsocks",
+                "method": unquote(method), "password": unquote(password)}
+    plugin = get_query_value(query, "plugin")
+    if plugin:
+        plugin_name, _, plugin_opts = plugin.partition(";")
+        outbound["plugin"] = plugin_name
+        if plugin_opts:
+            outbound["plugin_opts"] = plugin_opts
+    return _item("ss", unquote(host), port, outbound, udp=True,
+                 cred=outbound["password"])
+
+
+def parse_vless(link):
+    parsed = urlsplit(link)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    network = (get_query_value(query, "type") or "tcp").lower()
+    outbound = {"type": "vless", "uuid": unquote(parsed.username or "")}
+    if network == "tcp":
+        outbound["network"] = ["tcp"]
+    flow = get_query_value(query, "flow")
+    if flow == VLESS_FLOW:
+        outbound["flow"] = flow
+    tls = build_tls(get_query_value(query, "security"),
+                    server_name=get_query_value(query, "sni", "peer"),
+                    insecure=get_query_value(query, "allowInsecure", "insecure"),
+                    alpn=get_query_value(query, "alpn"),
+                    fingerprint=get_query_value(query, "fp", "fingerprint"),
+                    reality_public_key=get_query_value(query, "pbk", "publicKey"),
+                    reality_short_id=get_query_value(query, "sid", "shortId"))
+    if tls:
+        outbound["tls"] = tls
+    transport = build_transport(
+        network, host=get_query_value(query, "host"),
+        path=get_query_value(query, "path"),
+        header_type=get_query_value(query, "headerType"),
+        service_name=get_query_value(query, "serviceName", "service_name"))
+    if transport:
+        outbound["transport"] = transport
+    return _item("vless", parsed.hostname or "", parsed.port or 0,
+                 outbound, udp=True, cred=outbound["uuid"])
+
+
+def parse_trojan(link):
+    parsed = urlsplit(link)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    network = (get_query_value(query, "type") or "tcp").lower()
+    outbound = {"type": "trojan", "password": unquote(parsed.username or "")}
+    if network == "tcp":
+        outbound["network"] = ["tcp"]
+    tls = build_tls(get_query_value(query, "security") or "tls",
+                    server_name=get_query_value(query, "sni", "peer"),
+                    insecure=get_query_value(query, "allowInsecure", "insecure"),
+                    alpn=get_query_value(query, "alpn"),
+                    fingerprint=get_query_value(query, "fp", "fingerprint"))
+    if tls:
+        outbound["tls"] = tls
+    transport = build_transport(
+        network, host=get_query_value(query, "host"),
+        path=get_query_value(query, "path"),
+        header_type=get_query_value(query, "headerType"),
+        service_name=get_query_value(query, "serviceName", "service_name"))
+    if transport:
+        outbound["transport"] = transport
+    return _item("trojan", parsed.hostname or "", parsed.port or 0,
+                 outbound, udp=True, cred=outbound["password"])
+
+
+def parse_socks(link, scheme):
+    rest = link.split("://", 1)[1]
+    main, _fragment = split_fragment(rest)
+    main, query_text = split_query(main)
+    query = parse_qs(query_text, keep_blank_values=True)
+    main = restore_base64_body(main)
+    if "@" in main:
+        userinfo, host_port = main.rsplit("@", 1)
+    else:
+        userinfo, host_port = "", main
+    username, password = split_socks_credentials(userinfo)
+    host, port = split_host_port(host_port)
+    version = {"socks4": "4", "socks4a": "4a"}.get(scheme) or "5"
+    outbound = {"type": "socks", "version": version}
+    if username:
+        outbound["username"] = username
+    if password:
+        outbound["password"] = password
+    if version in {"4", "4a"}:
+        outbound["network"] = ["tcp"]
+    return _item(scheme, unquote(host), port, outbound,
+                 udp=version == "5", cred=password)
+
+
+def parse_hysteria2(link):
+    parsed = urlsplit(link)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    auth = unquote(parsed.username or "")
+    if parsed.password:
+        auth = auth + ":" + unquote(parsed.password)
+    if not auth:
+        raise ParseError("missing password")
+    outbound = {"type": "hysteria2", "password": auth}
+    obfs = get_query_value(query, "obfs")
+    if obfs:
+        outbound["obfs"] = {"type": obfs,
+                            "password": get_query_value(query, "obfs-password",
+                                                        "obfs_password")}
+    tls = {"enabled": True}
+    sni = get_query_value(query, "sni")
+    if sni:
+        tls["server_name"] = sni
+    if is_truthy(get_query_value(query, "insecure", "allowInsecure")):
+        tls["insecure"] = True
+    alpn = split_csv(get_query_value(query, "alpn"))
+    if alpn:
+        tls["alpn"] = alpn
+    outbound["tls"] = tls
+    return _item("hysteria2", parsed.hostname or "", parsed.port or 443,
+                 outbound, udp=False, cred=auth)
+
+
+def parse_tuic(link):
+    parsed = urlsplit(link)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    uuid = unquote(parsed.username or "")
+    password = unquote(parsed.password or "")
+    if not uuid or not password:
+        raise ParseError("missing uuid or password")
+    if not re.match(r"^[0-9a-fA-F\-]{16,}$", uuid):
+        raise ParseError("invalid uuid")
+    outbound = {"type": "tuic", "uuid": uuid, "password": password}
+    cc = (get_query_value(query, "congestion_control",
+                          "congestion-controller") or "bbr").lower()
+    outbound["congestion_control"] = cc if cc in TUIC_CC else "bbr"
+    relay = get_query_value(query, "udp_relay_mode")
+    if relay in {"native", "quic"}:
+        outbound["udp_relay_mode"] = relay
+    tls = {"enabled": True}
+    sni = get_query_value(query, "sni")
+    if sni:
+        tls["server_name"] = sni
+    if is_truthy(get_query_value(query, "allowInsecure", "insecure")):
+        tls["insecure"] = True
+    alpn = split_csv(get_query_value(query, "alpn"))
+    if alpn:
+        tls["alpn"] = alpn
+    outbound["tls"] = tls
+    return _item("tuic", parsed.hostname or "", parsed.port or 443,
+                 outbound, udp=False, cred=uuid + ":" + password)
+
+
+def parse_anytls(link):
+    parsed = urlsplit(link)
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    password = unquote(parsed.username or "")
+    if not password:
+        raise ParseError("missing password")
+    outbound = {"type": "anytls", "password": password}
+    tls = {"enabled": True}
+    sni = get_query_value(query, "sni")
+    if sni:
+        tls["server_name"] = sni
+    if is_truthy(get_query_value(query, "insecure", "allowInsecure")):
+        tls["insecure"] = True
+    alpn = split_csv(get_query_value(query, "alpn"))
+    if alpn:
+        tls["alpn"] = alpn
+    outbound["tls"] = tls
+    return _item("anytls", parsed.hostname or "", parsed.port or 443,
+                 outbound, udp=False, cred=password)
+
+
+def validate(outbound):
+    if not outbound.get("server"):
+        raise ParseError("missing server")
+    if not outbound.get("server_port"):
+        raise ParseError("missing server port")
+    proxy_type = outbound.get("type")
+    if proxy_type in {"vmess", "vless", "tuic"} and not outbound.get("uuid"):
+        raise ParseError("missing uuid")
+    if proxy_type == "shadowsocks" and (
+            not outbound.get("method") or not outbound.get("password")):
+        raise ParseError("missing method or password")
+    if proxy_type in {"trojan", "hysteria2", "anytls"} and not outbound.get("password"):
+        raise ParseError("missing password")
+
+
+PARSERS = {
+    "vmess": lambda link: parse_vmess(link),
+    "vless": lambda link: parse_vless(link),
+    "ss": lambda link: parse_ss(link),
+    "trojan": lambda link: parse_trojan(link),
+    "hysteria2": lambda link: parse_hysteria2(link),
+    "tuic": lambda link: parse_tuic(link),
+    "anytls": lambda link: parse_anytls(link),
+}
+
+
+# --------------------------------------------------------------------------
+# 输入层：逐行 ip:port + 分享链接混排 + 整段 base64 订阅
+# --------------------------------------------------------------------------
 
 def parse_line(line):
+    """纯 ip:port 列表路径：只认 IP，避免把网页 URL 当成代理。"""
     line = line.strip().lstrip("\ufeff").strip()
     if not line or line.startswith("#") or line.startswith("//"):
         return None
@@ -1045,20 +1640,20 @@ def parse_line(line):
         return None
     raw_scheme = (match.group("scheme") or "").lower()
     if raw_scheme:
-        scheme = SCHEME_TYPE.get(raw_scheme)
+        scheme = {"http": "http", "https": "https",
+                  "socks": "socks5", "socks5": "socks5", "socks5h": "socks5",
+                  "socks4": "socks4", "socks4a": "socks4a"}.get(raw_scheme)
         if scheme is None:
             return None
     else:
         scheme = "http"
     host = match.group("host").strip("[]")
     port = int(match.group("port"))
-    if not 1 <= port <= 65535:
-        return None
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return None
-    if not address.is_global:
+    if not address.is_global or not 1 <= port <= 65535:
         return None
     username = password = ""
     userinfo = match.group("userinfo") or ""
@@ -1066,96 +1661,159 @@ def parse_line(line):
         username, _, password = userinfo.partition(":")
         username = unquote(username)
         password = unquote(password)
-    return {
-        "scheme": scheme,
-        "host": host,
-        "port": port,
-        "username": username,
-        "password": password,
-    }
+    if scheme in {"http", "https"}:
+        outbound = {"type": "http", "server": host, "server_port": port}
+        if scheme == "https":
+            outbound["tls"] = {"enabled": True, "server_name": host,
+                               "insecure": True}
+        if username:
+            outbound["username"] = username
+            outbound["password"] = password
+        udp = False
+    else:
+        outbound = {"type": "socks", "server": host, "server_port": port}
+        if scheme == "socks4":
+            outbound["version"] = "4"
+        elif scheme == "socks4a":
+            outbound["version"] = "4a"
+        else:
+            outbound["version"] = "5"
+            if username:
+                outbound["username"] = username
+                outbound["password"] = password
+        if scheme in {"socks4", "socks4a"}:
+            outbound["network"] = ["tcp"]
+        udp = scheme == "socks5"
+    return {"scheme": scheme, "host": host, "port": port,
+            "outbound": outbound, "udp": udp, "cred": password}
 
 
-def pick(lines, limit, per_scheme):
-    unique = {}
+def find_links(text):
+    links, seen = [], set()
+    for match in LINK_RE.finditer(text):
+        link = match.group(0).strip().rstrip("),;")
+        if link and link not in seen:
+            seen.add(link)
+            links.append(link)
+    if links:
+        return links
+    try:
+        decoded = decode_base64_text(text)
+    except ParseError:
+        return []
+    for match in LINK_RE.finditer(decoded):
+        link = match.group(0).strip().rstrip("),;")
+        if link and link not in seen:
+            seen.add(link)
+            links.append(link)
+    return links
+
+
+def parse_link(link):
+    scheme = link.split("://", 1)[0].lower()
+    if scheme in SKIP_ALIAS:
+        scheme = SKIP_ALIAS[scheme]
+    if scheme in SKIP_REASONS:
+        return None, scheme, "skip"
+    normalized = SCHEME_ALIAS.get(scheme)
+    if not normalized:
+        return None, "unknown", "skip"
+    try:
+        if scheme in {"socks", "socks4", "socks4a", "socks5", "socks5h"}:
+            item = parse_socks(link, normalized)
+        else:
+            item = PARSERS[normalized](link)
+        validate(item["outbound"])
+        return item, None, None
+    except Exception as exc:
+        return None, normalized, "invalid:%s" % exc
+
+
+def collect(lines):
+    text = "\n".join(lines)
+    links = find_links(text)
+    link_set = set(links)
+    items, skipped, errors = [], Counter(), Counter()
+    for link in links:
+        item, key, status = parse_link(link)
+        if item is not None:
+            items.append(item)
+        elif status == "skip":
+            skipped[key] += 1
+        else:
+            errors[str(status)] += 1
     for line in lines:
-        item = parse_line(line)
-        if item is None:
+        stripped = line.strip()
+        if not stripped or stripped in link_set:
             continue
-        key = (item["host"], item["port"])
-        current = unique.get(key)
-        if current is None or PRIORITY[item["scheme"]] > PRIORITY[current["scheme"]]:
-            unique[key] = item
+        item = parse_line(stripped)
+        if item is not None:
+            items.append(item)
+    return items, skipped, errors
 
+
+def dedup(items):
+    """匿名代理按 host:port 选优；带凭据的节点按 host+port+协议+凭据去重。"""
+    anon, seen, result = {}, set(), []
+    for item in items:
+        scheme = item["scheme"]
+        if scheme in ANON_SCHEMES:
+            key = ("anon", item["host"], item["port"])
+            if key in anon:
+                index = anon[key]
+                if PRIORITY.get(scheme, 0) > PRIORITY.get(result[index]["scheme"], 0):
+                    result[index] = item
+                continue
+            anon[key] = len(result)
+        else:
+            key = ("cred", item["host"], item["port"], scheme, item["cred"])
+            if key in seen:
+                continue
+            seen.add(key)
+        result.append(item)
+    return result
+
+
+def pick(items, limit, per_scheme):
+    """按协议分桶后轮转取，保证每种协议都分得到名额。"""
+    buckets = {}
+    for item in dedup(items):
+        buckets.setdefault(item["scheme"], []).append(item)
+    schemes = list(buckets)
+    counts = Counter()
     picked = []
-    counts = {}
-    for item in unique.values():
-        if counts.get(item["scheme"], 0) >= per_scheme:
-            continue
-        counts[item["scheme"]] = counts.get(item["scheme"], 0) + 1
-        picked.append(item)
-        if len(picked) >= limit:
+    while len(picked) < limit:
+        progress = False
+        for scheme in schemes:
+            bucket = buckets[scheme]
+            if bucket and counts[scheme] < per_scheme and len(picked) < limit:
+                picked.append(bucket.pop(0))
+                counts[scheme] += 1
+                progress = True
+        if not progress:
             break
     return picked
 
 
-def build_outbound(tag, item):
-    server = item["host"]
-    port = item["port"]
-    scheme = item["scheme"]
-    if scheme == "http":
-        outbound = {"tag": tag, "type": "http", "server": server, "server_port": port}
-        if item["username"]:
-            outbound["username"] = item["username"]
-            outbound["password"] = item["password"]
-        return outbound
-    if scheme == "https":
-        outbound = {
-            "tag": tag,
-            "type": "http",
-            "server": server,
-            "server_port": port,
-            "tls": {"enabled": True, "server_name": server, "insecure": True},
-        }
-        if item["username"]:
-            outbound["username"] = item["username"]
-            outbound["password"] = item["password"]
-        return outbound
-    outbound = {"tag": tag, "type": "socks", "server": server, "server_port": port}
-    if scheme == "socks4":
-        outbound["version"] = "4"
-    elif scheme == "socks4a":
-        outbound["version"] = "4a"
-    else:
-        outbound["version"] = "5"
-        if item["username"]:
-            outbound["username"] = item["username"]
-            outbound["password"] = item["password"]
-    if scheme in TCP_ONLY:
-        outbound["network"] = ["tcp"]
-    return outbound
-
+# --------------------------------------------------------------------------
+# 出站构建与配置注入
+# --------------------------------------------------------------------------
 
 def build_group(tag, tags):
-    return {
-        "tag": tag,
-        "type": "urltest",
-        "outbounds": tags,
-        "url": PROBE_URL,
-        "interval": PROBE_INTERVAL,
-        "tolerance": 50,
-        "idle_timeout": IDLE_TIMEOUT,
-    }
+    return {"tag": tag, "type": "urltest", "outbounds": tags,
+            "url": PROBE_URL, "interval": PROBE_INTERVAL,
+            "tolerance": 50, "idle_timeout": IDLE_TIMEOUT}
 
 
 def derive(picked):
-    outbounds = []
-    tags = []
-    udp_tags = []
+    outbounds, tags, udp_tags = [], [], []
     for index, item in enumerate(picked, start=1):
         tag = "%s%d" % (CHAIN_PREFIX, index)
-        outbounds.append(build_outbound(tag, item))
+        outbound = dict(item["outbound"])
+        outbound["tag"] = tag
+        outbounds.append(outbound)
         tags.append(tag)
-        if item["scheme"] == "socks5":
+        if item["udp"]:
             udp_tags.append(tag)
     outbounds.append(build_group(AUTO_TAG, tags))
     if udp_tags:
@@ -1246,23 +1904,36 @@ def cmd_apply(args):
         return 2
     with open(args.input, "r", encoding="utf-8-sig", errors="replace") as handle:
         lines = handle.read().splitlines()
-    picked = pick(lines, args.pick, args.per_scheme)
+    items, skipped, errors = collect(lines)
+    picked = pick(items, args.pick, args.per_scheme)
     if not picked:
         print("ERROR=没有解析到可用代理")
         return 1
     outbounds, rules = derive(picked)
+    cleaned, dropped = [], []
+    for outbound in outbounds:
+        clean, sub = sanitize(outbound)
+        cleaned.append(clean)
+        dropped.extend(sub)
     config = load_config(args.file)
-    merge(config, outbounds, rules)
+    merge(config, cleaned, rules)
     write_config(config, args.output)
 
-    counts = {}
-    for item in picked:
-        counts[item["scheme"]] = counts.get(item["scheme"], 0) + 1
+    counts = Counter(item["outbound"]["type"] for item in picked)
     print("PICKED=%d" % len(picked))
-    print("SOCKS5=%d" % counts.get("socks5", 0))
-    print("SOCKS4=%d" % (counts.get("socks4", 0) + counts.get("socks4a", 0)))
-    print("HTTP=%d" % (counts.get("http", 0) + counts.get("https", 0)))
-    print("UDP_GROUP=%d" % (1 if counts.get("socks5") else 0))
+    print("BY_TYPE=" + ",".join("%s:%d" % pair for pair in sorted(counts.items())))
+    if skipped:
+        print("SKIPPED=" + ",".join("%s:%d" % pair for pair in sorted(skipped.items())))
+        print("NOTE=跳过 %d 条不支持的协议（写进配置会让 V2bX 起不来）：%s"
+              % (sum(skipped.values()),
+                 "、".join("%s(%s)" % (key, SKIP_REASONS.get(key, "无法识别"))
+                           for key in sorted(skipped))))
+    if errors:
+        print("NOTE=另有 %d 条链接凭据不全或格式错误，已跳过" % sum(errors.values()))
+    print("UDP_GROUP=%d" % (1 if any(outbound.get("tag") == UDP_TAG
+                                     for outbound in cleaned) else 0))
+    if dropped:
+        print("WARN=%d 个未知字段已丢弃：%s" % (len(dropped), ",".join(sorted(set(dropped)))))
     return 0
 
 
@@ -1299,8 +1970,8 @@ def main(argv=None):
     parser.add_argument("--file", required=True)
     parser.add_argument("--output")
     parser.add_argument("--input")
-    parser.add_argument("--pick", type=int, default=45)
-    parser.add_argument("--per-scheme", type=int, default=15, dest="per_scheme")
+    parser.add_argument("--pick", type=int, default=90)
+    parser.add_argument("--per-scheme", type=int, default=10, dest="per_scheme")
     args = parser.parse_args(argv)
     if args.action == "apply":
         return cmd_apply(args)
@@ -1313,6 +1984,19 @@ if __name__ == "__main__":
     sys.exit(main())
 CHAIN_PY_EOF
     chmod 700 "$CHAIN_PY"
+    if ! python3 -c 'import ast,sys; ast.parse(open(sys.argv[1], encoding="utf-8").read())' "$CHAIN_PY" >/dev/null 2>&1; then
+        if [[ -n "$prev" && -f "$prev" ]]; then
+            mv -f "$prev" "$CHAIN_PY"
+            chmod 700 "$CHAIN_PY"
+            echo -e "${yellow}新解析器语法自检未通过，已保留上一版${plain}"
+        else
+            rm -f "$CHAIN_PY"
+            echo -e "${red}解析器语法自检未通过，且没有上一版可回退${plain}"
+            return 1
+        fi
+    fi
+    [[ -n "$prev" ]] && rm -f "$prev"
+    return 0
 }
 
 chain_trim_log() {
@@ -1399,10 +2083,18 @@ chain_restart_verify() {
     state=$?
     (( state == 2 )) && return 2
     (( state == 1 )) && return 0
-    restart 1 >/dev/null 2>&1
-    if check_status; then
-        sleep 6
-        check_status && return 0
+    : > "$CHAIN_ORIGIN.restartlog"
+    restart 1 >>"$CHAIN_ORIGIN.restartlog" 2>&1
+    # 全协议出站启动更慢，给三轮复查机会，避免误判失败触发回滚
+    for wait in 3 6 10; do
+        sleep "$wait"
+        if check_status; then
+            rm -f "$CHAIN_ORIGIN.restartlog"
+            return 0
+        fi
+    done
+    if command -v journalctl >/dev/null 2>&1; then
+        journalctl -u V2bX.service -n 25 --no-pager >>"$CHAIN_ORIGIN.restartlog" 2>&1
     fi
     return 1
 }
@@ -1434,6 +2126,11 @@ chain_commit() {
     else
         echo -e "${red}回滚后 V2bX 仍未启动，请执行 V2bX log 排查${plain}"
     fi
+    if [[ -s "$CHAIN_ORIGIN.restartlog" ]]; then
+        echo -e "${yellow}--- 启动失败时的实际报错 ---${plain}"
+        tail -n 25 "$CHAIN_ORIGIN.restartlog"
+        echo -e "${yellow}--- 报错结束 ---${plain}"
+    fi
     chain_conf_set LAST_RESULT "重启失败已回滚"
     return 1
 }
@@ -1461,7 +2158,7 @@ chain_sync_run() {
         return 1
     fi
     chain_ensure_python || return 1
-    chain_write_py
+    chain_write_py || return 1
     url=$(chain_conf_get URL)
     [[ -z "$url" ]] && url="$CHAIN_DEFAULT_URL"
     echo "拉取代理列表：$url"
@@ -1490,8 +2187,7 @@ chain_sync_run() {
         chain_conf_set LAST_RESULT "无可用代理"
         return 1
     fi
-    printf '%s\n' "$summary" | grep -v '^PICKED=' | tr '\n' ' '
-    echo ""
+    printf '%s\n' "$summary" | grep -v '^PICKED=' | sed 's/^/  /'
     chain_commit "$tmpout" || return 1
     chain_conf_set LAST_RUN "$(date '+%F %T')"
     chain_conf_set LAST_COUNT "$picked"
@@ -1595,7 +2291,7 @@ chain_enable() {
         chain_conf_set CRON "0 */6 * * *"
         chain_conf_set HUMAN "每 6 小时"
     fi
-    chain_write_py
+    chain_write_py || return 1
     echo "开始首次同步 ..."
     if ! chain_sync force; then
         echo -e "${red}首次同步失败，未开启链式代理${plain}"
@@ -1618,7 +2314,7 @@ chain_disable() {
         return 0
     fi
     chain_ensure_python || return 1
-    chain_write_py
+    chain_write_py || return 1
     local tmp
     tmp=$(mktemp)
     if ! python3 "$CHAIN_PY" revert --file "$CHAIN_ORIGIN" --output "$tmp"; then

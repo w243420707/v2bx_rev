@@ -38,6 +38,16 @@ bash <(curl -Ls https://raw.githubusercontent.com/w243420707/v2bx_rev/main/scrip
 
 ## Changelog
 
+### v0.3.0 (2026-11-29)
+
+* 链式代理（菜单 17）升级为**全协议解析**：除原有 http / https / socks4 / socks4a / socks5 与裸 `ip:port` 外，新增识别 vmess / vless / ss / trojan / hysteria2（含 `hy2` 别名）/ tuic / anytls 分享链接，并支持整段 base64 订阅与混排文本。共 13 类协议。
+* 明确跳过 6 类写进配置会让 V2bX 启动失败的协议（ssr / naive / wireguard / ssh / tor / shadowtls），按类型聚合一行写进日志说明原因，不静默丢弃。
+* 修掉配额饥饿：旧逻辑按列表顺序取前 45 条，免费列表里 socks4 占绝大多数时新协议一条都分不到。改为按协议分桶、跨桶轮转取，总量 90 / 每类 10，保证每种协议都分得到名额。
+* 出站字段按 sing-box 1.13 的 option 白名单生成，未知字段写入前挡掉；`flow` 白名单、`alter_id` 归零、残缺 reality 块丢弃、域名出站补 `domain_resolver`；hy2 / tuic / anytls 缺必填凭据的链接跳过而不是写残缺出站。
+* `chain-udp` 组只收明确支持 UDP 的协议，QUIC 类不混入；解析器每次写入后做语法自检，失败保留上一版。
+* 重启校验由 6 秒单窗口改为 3/6/10 秒三轮复查；启动失败回滚时打印实际报错，不再掩盖根因。
+* 只对 sing 核生效；升级执行 `V2bX update_shell`（或菜单 14）即可，不需要重装二进制。
+
 ### v0.2.0 (2026-11-28)
 
 * 新增「singbox 链式代理」（菜单 17 / `V2bX chain`）：支持开启关闭、定时周期（30 分钟 ~ 每天）、代理列表源地址，定时拉取后写入 `sing_origin.json` 并重启 V2bX。
