@@ -20,10 +20,31 @@ bash <(curl -Ls https://raw.githubusercontent.com/w243420707/v2bx_rev/main/scrip
 | `V2bX install` / `uninstall` | 安装 / 卸载 |
 | `V2bX x25519` | 生成 x25519 密钥 |
 | `V2bX generate` | 生成配置文件 |
+| `V2bX chain` | singbox 链式代理（开关 / 定时 / 列表源） |
+| `V2bX chain-sync` | 立即同步一次链式代理（供 cron 调用） |
 
 首次安装时脚本会询问是否自动生成配置文件，也可随时用 `V2bX generate` 重新生成。配置文件位于 `/etc/V2bX/config.json`。
 
+## 链式代理
+
+菜单 17（或 `V2bX chain`）可以开启「singbox 链式代理」：按设定周期从代理列表源拉取代理，转成 sing-box 出站写进 `/etc/V2bX/sing_origin.json`，把 sing 核所有节点的出站流量转给代理组，随后重启 V2bX 生效。
+
+* 只影响 `sing` 核；`xray` 核走 `custom_outbound.json` / `route.json`，不受影响。
+* 写入的 tag 固定为 `chain-<序号>` / `chain-auto` / `chain-udp`，前缀为系统保留，请勿自建同名出站。
+* 关闭会删掉这些出站和对应的路由规则，其余键原样保留。
+* 用 `V2bX generate` 重新生成配置会覆盖 `sing_origin.json`，脚本会自动重新注入一次。
+* 需要 `python3`（缺失时脚本会尝试自动安装）；定时依赖 `cron`。
+* **安全提醒**：开启后全部客户流量经第三方代理转发，代理方可以看到明文流量、注入内容或记录访问，只建议自用或测试环境开启。
+
 ## Changelog
+
+### v0.2.0 (2026-11-28)
+
+* 新增「singbox 链式代理」（菜单 17 / `V2bX chain`）：支持开启关闭、定时周期（30 分钟 ~ 每天）、代理列表源地址，定时拉取后写入 `sing_origin.json` 并重启 V2bX。
+* 支持 http / https / socks4 / socks4a / socks5 与裸 `ip:port` 列表，自动丢弃私网、回环、端口越界的脏行；同端口多协议时保留能力最强的那个。
+* 出站按 `chain-auto`（tcp，全部代理）与 `chain-udp`（udp，仅 socks5）两个 urltest 组自动选优，`chain-udp` 在这批没有 socks5 时不生成。
+* 写入前备份、临时文件原子替换、重启后两次状态复查，启动失败自动回滚上一份配置；内容没变化时跳过重启。
+* 卸载时会一并清理 crontab 里的同步任务。
 
 ### v0.1.7 (2026-10-27)
 

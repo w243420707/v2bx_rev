@@ -165,6 +165,8 @@ uninstall() {
         systemctl daemon-reload
         systemctl reset-failed
     fi
+    chain_cron_remove
+    chain_unlock
     rm /etc/V2bX/ -rf
     rm /usr/local/V2bX/ -rf
 
@@ -918,6 +920,10 @@ masquerade:
 EOF
     echo -e "${green}V2bX 配置文件生成完成，正在重新启动 V2bX 服务${plain}"
     restart 0
+    if [[ "$(chain_conf_get ENABLED)" == "1" ]] && declare -F chain_sync >/dev/null 2>&1; then
+        echo -e "${yellow}检测到链式代理已开启，正在重新注入 sing_origin.json ...${plain}"
+        chain_sync force
+    fi
     before_show_menu
 }
 
@@ -938,6 +944,739 @@ open_ports() {
     echo -e "${green}放开防火墙端口成功！${plain}"
 }
 
+# ---------------------------------------------------------------------------
+# singbox 链式代理：定时拉取代理列表，写进 sing_origin.json 的出站，重启生效
+# 只增删 tag 以 chain- 开头的出站与规则，其余键原样保留
+# ---------------------------------------------------------------------------
+CHAIN_CONF="/etc/V2bX/chain_proxy.conf"
+CHAIN_ORIGIN="/etc/V2bX/sing_origin.json"
+CHAIN_LOG="/etc/V2bX/chain_sync.log"
+CHAIN_PY="/etc/V2bX/chain_apply.py"
+CHAIN_LOCK="/var/lock/V2bX-chain.lock"
+CHAIN_CRON_TAG="V2bX-chain-sync"
+CHAIN_DEFAULT_URL="https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/all.txt"
+CHAIN_PICK=45
+CHAIN_PER_SCHEME=15
+
+chain_conf_get() {
+    [[ -f "$CHAIN_CONF" ]] || return 1
+    awk -F= -v k="$1" '$1==k { sub(/^[^=]*=/, ""); print; exit }' "$CHAIN_CONF" 2>/dev/null
+}
+
+chain_conf_set() {
+    local key="$1" value="$2" tmp
+    mkdir -p /etc/V2bX 2>/dev/null
+    tmp=$(mktemp)
+    if [[ -f "$CHAIN_CONF" ]]; then
+        awk -F= -v k="$key" '$1!=k' "$CHAIN_CONF" > "$tmp"
+    fi
+    printf '%s=%s\n' "$key" "$value" >> "$tmp"
+    chmod 600 "$tmp" 2>/dev/null
+    mv -f "$tmp" "$CHAIN_CONF"
+}
+
+chain_ensure_python() {
+    command -v python3 >/dev/null 2>&1 && return 0
+    echo -e "${yellow}未检测到 python3，正在尝试安装 ...${plain}"
+    case "${release}" in
+        alpine) apk add --no-cache python3 >/dev/null 2>&1 ;;
+        centos) yum install -y python3 >/dev/null 2>&1 ;;
+        arch) pacman -S --noconfirm --needed python >/dev/null 2>&1 ;;
+        *) apt-get update -y >/dev/null 2>&1; apt-get install -y python3 >/dev/null 2>&1 ;;
+    esac
+    command -v python3 >/dev/null 2>&1 && return 0
+    echo -e "${red}缺少 python3，无法改写配置，请先安装后重试${plain}"
+    return 1
+}
+
+chain_write_py() {
+    mkdir -p /etc/V2bX 2>/dev/null
+    cat <<'CHAIN_PY_EOF' > "$CHAIN_PY"
+#!/usr/bin/env python3
+"""V2bX 链式代理配置器。
+
+把代理列表转成 sing-box 出站并注入 sing_origin.json：
+只增删 tag 以 chain- 开头的出站、以及 outbound 指向它们的规则，
+其余键原样保留，重复执行结果一致。
+"""
+
+import argparse
+import ipaddress
+import json
+import re
+import sys
+from urllib.parse import unquote
+
+CHAIN_PREFIX = "chain-"
+AUTO_TAG = "chain-auto"
+UDP_TAG = "chain-udp"
+PROBE_URL = "http://cp.cloudflare.com/generate_204"
+PROBE_INTERVAL = "3m"
+IDLE_TIMEOUT = "30m"
+
+LINE_RE = re.compile(
+    r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://)?"
+    r"(?:(?P<userinfo>[^@\s/]+)@)?"
+    r"(?P<host>\[[0-9A-Fa-f:.]+\]|[^\s:/?#]+):(?P<port>\d{1,5})"
+    r"(?:[/?#]\S*)?$"
+)
+
+SCHEME_TYPE = {
+    "http": "http",
+    "https": "https",
+    "socks": "socks5",
+    "socks5": "socks5",
+    "socks5h": "socks5",
+    "socks4": "socks4",
+    "socks4a": "socks4a",
+}
+# 同一个 ip:port 出现多种协议时保留能力最强的那个
+PRIORITY = {"socks5": 5, "socks4a": 4, "socks4": 3, "https": 2, "http": 1}
+# socks4 / http 出站不支持 UDP；socks4 默认会声明支持，必须显式收紧到 tcp
+TCP_ONLY = {"socks4", "socks4a", "http", "https"}
+
+
+def parse_line(line):
+    line = line.strip().lstrip("\ufeff").strip()
+    if not line or line.startswith("#") or line.startswith("//"):
+        return None
+    match = LINE_RE.match(line)
+    if not match:
+        return None
+    raw_scheme = (match.group("scheme") or "").lower()
+    if raw_scheme:
+        scheme = SCHEME_TYPE.get(raw_scheme)
+        if scheme is None:
+            return None
+    else:
+        scheme = "http"
+    host = match.group("host").strip("[]")
+    port = int(match.group("port"))
+    if not 1 <= port <= 65535:
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if not address.is_global:
+        return None
+    username = password = ""
+    userinfo = match.group("userinfo") or ""
+    if userinfo:
+        username, _, password = userinfo.partition(":")
+        username = unquote(username)
+        password = unquote(password)
+    return {
+        "scheme": scheme,
+        "host": host,
+        "port": port,
+        "username": username,
+        "password": password,
+    }
+
+
+def pick(lines, limit, per_scheme):
+    unique = {}
+    for line in lines:
+        item = parse_line(line)
+        if item is None:
+            continue
+        key = (item["host"], item["port"])
+        current = unique.get(key)
+        if current is None or PRIORITY[item["scheme"]] > PRIORITY[current["scheme"]]:
+            unique[key] = item
+
+    picked = []
+    counts = {}
+    for item in unique.values():
+        if counts.get(item["scheme"], 0) >= per_scheme:
+            continue
+        counts[item["scheme"]] = counts.get(item["scheme"], 0) + 1
+        picked.append(item)
+        if len(picked) >= limit:
+            break
+    return picked
+
+
+def build_outbound(tag, item):
+    server = item["host"]
+    port = item["port"]
+    scheme = item["scheme"]
+    if scheme == "http":
+        outbound = {"tag": tag, "type": "http", "server": server, "server_port": port}
+        if item["username"]:
+            outbound["username"] = item["username"]
+            outbound["password"] = item["password"]
+        return outbound
+    if scheme == "https":
+        outbound = {
+            "tag": tag,
+            "type": "http",
+            "server": server,
+            "server_port": port,
+            "tls": {"enabled": True, "server_name": server, "insecure": True},
+        }
+        if item["username"]:
+            outbound["username"] = item["username"]
+            outbound["password"] = item["password"]
+        return outbound
+    outbound = {"tag": tag, "type": "socks", "server": server, "server_port": port}
+    if scheme == "socks4":
+        outbound["version"] = "4"
+    elif scheme == "socks4a":
+        outbound["version"] = "4a"
+    else:
+        outbound["version"] = "5"
+        if item["username"]:
+            outbound["username"] = item["username"]
+            outbound["password"] = item["password"]
+    if scheme in TCP_ONLY:
+        outbound["network"] = ["tcp"]
+    return outbound
+
+
+def build_group(tag, tags):
+    return {
+        "tag": tag,
+        "type": "urltest",
+        "outbounds": tags,
+        "url": PROBE_URL,
+        "interval": PROBE_INTERVAL,
+        "tolerance": 50,
+        "idle_timeout": IDLE_TIMEOUT,
+    }
+
+
+def derive(picked):
+    outbounds = []
+    tags = []
+    udp_tags = []
+    for index, item in enumerate(picked, start=1):
+        tag = "%s%d" % (CHAIN_PREFIX, index)
+        outbounds.append(build_outbound(tag, item))
+        tags.append(tag)
+        if item["scheme"] == "socks5":
+            udp_tags.append(tag)
+    outbounds.append(build_group(AUTO_TAG, tags))
+    if udp_tags:
+        outbounds.append(build_group(UDP_TAG, udp_tags))
+    rules = [{"network": ["tcp"], "outbound": AUTO_TAG}]
+    if udp_tags:
+        rules.append({"network": ["udp"], "outbound": UDP_TAG})
+    return outbounds, rules
+
+
+def is_catchall(rule):
+    if not isinstance(rule, dict):
+        return False
+    if set(rule) - {"outbound", "network", "action"}:
+        return False
+    if rule.get("action") not in (None, "route", "direct"):
+        return False
+    network = rule.get("network")
+    if network is None:
+        return True
+    if isinstance(network, str):
+        network = [network]
+    if not isinstance(network, list):
+        return False
+    return {"tcp", "udp"} <= {str(item).lower() for item in network}
+
+
+def is_chain_tag(value):
+    # 只认自己写进去的 tag，避免误删用户自建的 chain-xxx
+    return bool(re.match(r"^chain-(?:\d+|auto|udp)$", str(value)))
+
+
+def is_chain_outbound(outbound):
+    return isinstance(outbound, dict) and is_chain_tag(outbound.get("tag", ""))
+
+
+def is_chain_rule(rule):
+    return isinstance(rule, dict) and is_chain_tag(rule.get("outbound", ""))
+
+
+def merge(config, outbounds, rules):
+    kept = config.get("outbounds")
+    if not isinstance(kept, list):
+        kept = []
+    config["outbounds"] = [item for item in kept if not is_chain_outbound(item)] + outbounds
+
+    route = config.get("route")
+    if not isinstance(route, dict):
+        route = {}
+        config["route"] = route
+    current = route.get("rules")
+    if not isinstance(current, list):
+        current = []
+    clean = [item for item in current if not is_chain_rule(item)]
+    position = len(clean)
+    for index, item in enumerate(clean):
+        if is_catchall(item):
+            position = index
+            break
+    route["rules"] = clean[:position] + rules + clean[position:]
+
+
+def load_config(path):
+    try:
+        with open(path, "r", encoding="utf-8-sig") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        print("ERROR=找不到配置文件 %s" % path)
+        raise SystemExit(2)
+    except json.JSONDecodeError as exc:
+        print("ERROR=配置文件不是合法 JSON：%s" % exc)
+        raise SystemExit(2)
+    if not isinstance(data, dict):
+        print("ERROR=配置文件根节点必须是对象")
+        raise SystemExit(2)
+    return data
+
+
+def write_config(config, path):
+    text = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def cmd_apply(args):
+    if not args.input or not args.output:
+        print("ERROR=apply 需要 --input 和 --output")
+        return 2
+    with open(args.input, "r", encoding="utf-8-sig", errors="replace") as handle:
+        lines = handle.read().splitlines()
+    picked = pick(lines, args.pick, args.per_scheme)
+    if not picked:
+        print("ERROR=没有解析到可用代理")
+        return 1
+    outbounds, rules = derive(picked)
+    config = load_config(args.file)
+    merge(config, outbounds, rules)
+    write_config(config, args.output)
+
+    counts = {}
+    for item in picked:
+        counts[item["scheme"]] = counts.get(item["scheme"], 0) + 1
+    print("PICKED=%d" % len(picked))
+    print("SOCKS5=%d" % counts.get("socks5", 0))
+    print("SOCKS4=%d" % (counts.get("socks4", 0) + counts.get("socks4a", 0)))
+    print("HTTP=%d" % (counts.get("http", 0) + counts.get("https", 0)))
+    print("UDP_GROUP=%d" % (1 if counts.get("socks5") else 0))
+    return 0
+
+
+def cmd_revert(args):
+    if not args.output:
+        print("ERROR=revert 需要 --output")
+        return 2
+    config = load_config(args.file)
+    merge(config, [], [])
+    write_config(config, args.output)
+    print("REVERTED=1")
+    return 0
+
+
+def cmd_status(args):
+    config = load_config(args.file)
+    outbounds = [item for item in config.get("outbounds") or [] if is_chain_outbound(item)]
+    route = config.get("route")
+    rules = []
+    if isinstance(route, dict):
+        rules = [item for item in route.get("rules") or [] if is_chain_rule(item)]
+    nodes = [item for item in outbounds if item.get("type") != "urltest"]
+    groups = [item for item in outbounds if item.get("type") == "urltest"]
+    print("NODES=%d" % len(nodes))
+    print("GROUPS=%d" % len(groups))
+    print("RULES=%d" % len(rules))
+    print("INJECTED=%d" % (1 if nodes and rules else 0))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("apply", "revert", "status"))
+    parser.add_argument("--file", required=True)
+    parser.add_argument("--output")
+    parser.add_argument("--input")
+    parser.add_argument("--pick", type=int, default=45)
+    parser.add_argument("--per-scheme", type=int, default=15, dest="per_scheme")
+    args = parser.parse_args(argv)
+    if args.action == "apply":
+        return cmd_apply(args)
+    if args.action == "revert":
+        return cmd_revert(args)
+    return cmd_status(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+CHAIN_PY_EOF
+    chmod 700 "$CHAIN_PY"
+}
+
+chain_trim_log() {
+    [[ -f "$CHAIN_LOG" ]] || return 0
+    local size
+    size=$(wc -c < "$CHAIN_LOG" 2>/dev/null || echo 0)
+    if [[ "${size:-0}" -gt 262144 ]]; then
+        tail -n 200 "$CHAIN_LOG" > "$CHAIN_LOG.tmp" 2>/dev/null && mv -f "$CHAIN_LOG.tmp" "$CHAIN_LOG"
+    fi
+}
+
+chain_lock() {
+    if [[ -d "$CHAIN_LOCK" ]]; then
+        if find "$CHAIN_LOCK" -maxdepth 0 -mmin +30 2>/dev/null | grep -q .; then
+            rm -rf "$CHAIN_LOCK"
+        else
+            return 1
+        fi
+    fi
+    mkdir "$CHAIN_LOCK" 2>/dev/null
+}
+
+chain_unlock() {
+    rm -rf "$CHAIN_LOCK"
+}
+
+chain_ensure_cron_tool() {
+    command -v crontab >/dev/null 2>&1 && return 0
+    case "${release}" in
+        alpine) apk add --no-cache busybox >/dev/null 2>&1 ;;
+        centos) yum install -y cronie >/dev/null 2>&1 ;;
+        arch) pacman -S --noconfirm --needed cronie >/dev/null 2>&1 ;;
+        *) apt-get update -y >/dev/null 2>&1; apt-get install -y cron >/dev/null 2>&1 ;;
+    esac
+    command -v crontab >/dev/null 2>&1
+}
+
+chain_cron_service() {
+    if [[ x"${release}" == x"alpine" ]]; then
+        rc-update add crond default >/dev/null 2>&1
+        rc-service crond start >/dev/null 2>&1
+        local pid
+        pid=$(pgrep -x crond 2>/dev/null | head -n1)
+        [[ -n "$pid" ]] && kill -HUP "$pid" 2>/dev/null
+    else
+        local unit="cron"
+        [[ x"${release}" == x"centos" ]] && unit="crond"
+        systemctl enable "$unit" >/dev/null 2>&1
+        systemctl start "$unit" >/dev/null 2>&1
+    fi
+    return 0
+}
+
+chain_cron_install() {
+    local cron_expr="$1" line tmp
+    [[ -z "$cron_expr" ]] && cron_expr="0 */6 * * *"
+    chain_ensure_cron_tool || return 1
+    line="$cron_expr /usr/bin/V2bX chain-sync >> $CHAIN_LOG 2>&1 # $CHAIN_CRON_TAG"
+    tmp=$(mktemp)
+    crontab -l 2>/dev/null | grep -v "$CHAIN_CRON_TAG" > "$tmp"
+    printf '%s\n' "$line" >> "$tmp"
+    if crontab "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        chain_cron_service
+        return 0
+    fi
+    rm -f "$tmp"
+    return 1
+}
+
+chain_cron_remove() {
+    command -v crontab >/dev/null 2>&1 || return 0
+    local tmp
+    tmp=$(mktemp)
+    crontab -l 2>/dev/null | grep -v "$CHAIN_CRON_TAG" > "$tmp"
+    crontab "$tmp" >/dev/null 2>&1
+    rm -f "$tmp"
+    return 0
+}
+
+chain_restart_verify() {
+    local state
+    check_status
+    state=$?
+    (( state == 2 )) && return 2
+    (( state == 1 )) && return 0
+    restart 1 >/dev/null 2>&1
+    if check_status; then
+        sleep 6
+        check_status && return 0
+    fi
+    return 1
+}
+
+chain_commit() {
+    local newfile="$1"
+    if cmp -s "$newfile" "$CHAIN_ORIGIN"; then
+        rm -f "$newfile"
+        echo "配置无变化，跳过重启"
+        return 0
+    fi
+    cp -p "$CHAIN_ORIGIN" "$CHAIN_ORIGIN.chainbak" 2>/dev/null
+    chmod 644 "$newfile" 2>/dev/null
+    mv -f "$newfile" "$CHAIN_ORIGIN"
+    if chain_restart_verify; then
+        echo -e "${green}已写入 $CHAIN_ORIGIN 并重启 V2bX${plain}"
+        return 0
+    fi
+    cp -p "$CHAIN_ORIGIN" "$CHAIN_ORIGIN.chainfail" 2>/dev/null
+    [[ -f "$CHAIN_ORIGIN.chainbak" ]] && mv -f "$CHAIN_ORIGIN.chainbak" "$CHAIN_ORIGIN"
+    if [[ x"${release}" == x"alpine" ]]; then
+        service V2bX restart >/dev/null 2>&1
+    else
+        systemctl restart V2bX >/dev/null 2>&1
+    fi
+    sleep 3
+    if check_status; then
+        echo -e "${red}V2bX 启动失败，已回滚上一份配置并恢复运行（现场见 $CHAIN_ORIGIN.chainfail）${plain}"
+    else
+        echo -e "${red}回滚后 V2bX 仍未启动，请执行 V2bX log 排查${plain}"
+    fi
+    chain_conf_set LAST_RESULT "重启失败已回滚"
+    return 1
+}
+
+chain_sync() {
+    ( chain_sync_run "$@" )
+}
+
+chain_sync_run() {
+    trap 'chain_unlock' EXIT
+    local force="$1" enabled url raw tmpout summary picked
+    enabled=$(chain_conf_get ENABLED)
+    if [[ "$enabled" != "1" && "$force" != "force" ]]; then
+        echo "链式代理未开启，无需同步。"
+        return 0
+    fi
+    chain_trim_log
+    if ! chain_lock; then
+        echo "上一次同步还没结束，本次跳过。"
+        return 0
+    fi
+    if [[ ! -f "$CHAIN_ORIGIN" ]]; then
+        echo -e "${red}未找到 $CHAIN_ORIGIN，请先用菜单 15 生成配置${plain}"
+        chain_conf_set LAST_RESULT "缺少 sing_origin.json"
+        return 1
+    fi
+    chain_ensure_python || return 1
+    chain_write_py
+    url=$(chain_conf_get URL)
+    [[ -z "$url" ]] && url="$CHAIN_DEFAULT_URL"
+    echo "拉取代理列表：$url"
+    raw=$(mktemp)
+    if ! curl -fsSL --max-time 30 --retry 2 -A "V2bX-chain/1.0" "$url" -o "$raw"; then
+        echo -e "${red}下载失败，现有配置保持不变${plain}"
+        rm -f "$raw"
+        chain_conf_set LAST_RUN "$(date '+%F %T')"
+        chain_conf_set LAST_RESULT "下载失败"
+        return 1
+    fi
+    tmpout=$(mktemp)
+    if ! summary=$(python3 "$CHAIN_PY" apply --input "$raw" --file "$CHAIN_ORIGIN" --output "$tmpout" --pick "$CHAIN_PICK" --per-scheme "$CHAIN_PER_SCHEME" 2>&1); then
+        echo -e "${red}解析失败：${plain}$summary"
+        rm -f "$raw" "$tmpout"
+        chain_conf_set LAST_RUN "$(date '+%F %T')"
+        chain_conf_set LAST_RESULT "解析失败"
+        return 1
+    fi
+    rm -f "$raw"
+    picked=$(printf '%s\n' "$summary" | sed -n 's/^PICKED=//p')
+    if [[ -z "$picked" || "$picked" == "0" ]]; then
+        echo -e "${red}列表里没有可用代理，现有配置保持不变${plain}"
+        rm -f "$tmpout"
+        chain_conf_set LAST_RUN "$(date '+%F %T')"
+        chain_conf_set LAST_RESULT "无可用代理"
+        return 1
+    fi
+    printf '%s\n' "$summary" | grep -v '^PICKED=' | tr '\n' ' '
+    echo ""
+    chain_commit "$tmpout" || return 1
+    chain_conf_set LAST_RUN "$(date '+%F %T')"
+    chain_conf_set LAST_COUNT "$picked"
+    chain_conf_set LAST_RESULT "成功"
+    return 0
+}
+
+chain_show_summary() {
+    local enabled url human last_run last_count last_result
+    enabled=$(chain_conf_get ENABLED)
+    enabled=${enabled:-0}
+    url=$(chain_conf_get URL)
+    [[ -z "$url" ]] && url="$CHAIN_DEFAULT_URL"
+    human=$(chain_conf_get HUMAN)
+    [[ -z "$human" ]] && human="每 6 小时"
+    last_run=$(chain_conf_get LAST_RUN)
+    last_count=$(chain_conf_get LAST_COUNT)
+    last_result=$(chain_conf_get LAST_RESULT)
+    if [[ "$enabled" == "1" ]]; then
+        echo -e "  状态：${green}已开启${plain}"
+    else
+        echo -e "  状态：${yellow}未开启${plain}"
+    fi
+    echo "  定时：$human"
+    if [[ -n "$last_run" ]]; then
+        echo "  上次：$last_run ${last_result}（${last_count:-0} 个出口）"
+    fi
+    echo "  源：$url"
+    if [[ -f "$CHAIN_ORIGIN" ]]; then
+        if grep -q '"chain-auto"' "$CHAIN_ORIGIN" 2>/dev/null; then
+            echo -e "  已注入：${green}是${plain}"
+        else
+            echo -e "  已注入：${red}否${plain}"
+        fi
+    fi
+}
+
+chain_set_url() {
+    local url
+    read -rp "请输入代理列表地址（回车保留当前）：" url
+    [[ -z "$url" ]] && return 0
+    if [[ ! "$url" =~ ^https?:// ]]; then
+        echo -e "${red}地址必须以 http:// 或 https:// 开头${plain}"
+        return 1
+    fi
+    chain_conf_set URL "$url"
+    echo -e "${green}已保存，建议用 4 立即同步一次验证${plain}"
+}
+
+chain_set_cron() {
+    local choice cron human
+    echo "  1. 每 30 分钟"
+    echo "  2. 每 1 小时"
+    echo "  3. 每 3 小时"
+    echo "  4. 每 6 小时（默认）"
+    echo "  5. 每 12 小时"
+    echo "  6. 每天凌晨 4:17"
+    read -rp "请输入选择 [1-6]: " choice
+    case "$choice" in
+        1) cron="*/30 * * * *"; human="每 30 分钟" ;;
+        2) cron="0 * * * *"; human="每 1 小时" ;;
+        3) cron="0 */3 * * *"; human="每 3 小时" ;;
+        4) cron="0 */6 * * *"; human="每 6 小时" ;;
+        5) cron="0 */12 * * *"; human="每 12 小时" ;;
+        6) cron="17 4 * * *"; human="每天 04:17" ;;
+        *) echo -e "${red}请输入正确的数字 [1-6]${plain}"; return 1 ;;
+    esac
+    chain_conf_set CRON "$cron"
+    chain_conf_set HUMAN "$human"
+    if [[ "$(chain_conf_get ENABLED)" == "1" ]]; then
+        if chain_cron_install "$cron"; then
+            echo -e "${green}定时已更新为 $human${plain}"
+        else
+            echo -e "${red}定时已保存，但 crontab 写入失败${plain}"
+        fi
+    else
+        echo -e "${green}定时已保存为 $human（开启后生效）${plain}"
+    fi
+}
+
+chain_show_log() {
+    if [[ -f "$CHAIN_LOG" ]]; then
+        tail -n 30 "$CHAIN_LOG"
+    else
+        echo "还没有同步日志"
+    fi
+}
+
+chain_enable() {
+    check_install || return 1
+    if [[ ! -f "$CHAIN_ORIGIN" ]]; then
+        echo -e "${red}未找到 /etc/V2bX/sing_origin.json，请先用菜单 15 生成配置${plain}"
+        return 1
+    fi
+    if ! grep -q '"sing"' /etc/V2bX/config.json 2>/dev/null; then
+        echo -e "${yellow}提示：config.json 里没有 sing 核，链式代理不会生效${plain}"
+    fi
+    chain_ensure_python || return 1
+    [[ -z "$(chain_conf_get URL)" ]] && chain_conf_set URL "$CHAIN_DEFAULT_URL"
+    if [[ -z "$(chain_conf_get CRON)" ]]; then
+        chain_conf_set CRON "0 */6 * * *"
+        chain_conf_set HUMAN "每 6 小时"
+    fi
+    chain_write_py
+    echo "开始首次同步 ..."
+    if ! chain_sync force; then
+        echo -e "${red}首次同步失败，未开启链式代理${plain}"
+        return 1
+    fi
+    chain_conf_set ENABLED 1
+    if chain_cron_install "$(chain_conf_get CRON)"; then
+        echo -e "${green}链式代理已开启，定时任务已写入 crontab${plain}"
+    else
+        echo -e "${yellow}链式代理已开启，但 crontab 写入失败，请检查 cron 是否正常运行${plain}"
+    fi
+    return 0
+}
+
+chain_disable() {
+    chain_cron_remove
+    if [[ ! -f "$CHAIN_ORIGIN" ]]; then
+        chain_conf_set ENABLED 0
+        echo -e "${green}已关闭（没有 sing_origin.json，无需恢复）${plain}"
+        return 0
+    fi
+    chain_ensure_python || return 1
+    chain_write_py
+    local tmp
+    tmp=$(mktemp)
+    if ! python3 "$CHAIN_PY" revert --file "$CHAIN_ORIGIN" --output "$tmp"; then
+        rm -f "$tmp"
+        echo -e "${red}恢复配置失败，请手工检查 $CHAIN_ORIGIN${plain}"
+        return 1
+    fi
+    if chain_commit "$tmp"; then
+        chain_conf_set ENABLED 0
+        chain_conf_set LAST_RESULT "已关闭"
+        echo -e "${green}链式代理已关闭，已恢复直连${plain}"
+        return 0
+    fi
+    echo -e "${red}恢复失败，配置未改动（仍为链式），定时任务已移除，可稍后重试关闭${plain}"
+    return 1
+}
+
+chain_toggle() {
+    local enabled
+    enabled=$(chain_conf_get ENABLED)
+    enabled=${enabled:-0}
+    if [[ "$enabled" == "1" ]]; then
+        confirm "确定关闭链式代理并恢复直连吗" "y" || return 0
+        chain_disable
+        return 0
+    fi
+    echo -e "${red}注意：开启后本机 sing 核所有节点的出站流量都会经由第三方免费代理转发，${plain}"
+    echo -e "${red}代理方可以看到明文流量、注入内容或记录访问，只建议自用或测试环境使用。${plain}"
+    confirm "确认开启" "n" || return 0
+    chain_enable
+}
+
+chain_menu() {
+    local choice temp_key
+    while true; do
+        echo ""
+        echo -e "${green}singbox 链式代理${plain}"
+        chain_show_summary
+        echo "————————————————"
+        echo "  1. 开启 / 关闭"
+        echo "  2. 设置定时"
+        echo "  3. 设置代理列表地址"
+        echo "  4. 立即同步一次"
+        echo "  5. 查看最近日志"
+        echo "  0. 返回主菜单"
+        read -rp "请输入选择 [0-5]: " choice
+        case "$choice" in
+            1) chain_toggle ;;
+            2) chain_set_cron ;;
+            3) chain_set_url ;;
+            4) chain_sync force; echo ""; read -rp "按回车继续: " temp_key ;;
+            5) chain_show_log; echo ""; read -rp "按回车继续: " temp_key ;;
+            0) before_show_menu; return 0 ;;
+            *) echo -e "${red}请输入正确的数字 [0-5]${plain}" ;;
+        esac
+    done
+}
+
 show_usage() {
     echo "V2bX 管理脚本使用方法: "
     echo "------------------------------------------"
@@ -951,6 +1690,8 @@ show_usage() {
     echo "V2bX log          - 查看 V2bX 日志"
     echo "V2bX x25519       - 生成 x25519 密钥"
     echo "V2bX generate     - 生成 V2bX 配置文件"
+    echo "V2bX chain        - singbox 链式代理（开关/定时/列表源）"
+    echo "V2bX chain-sync   - 立即同步一次链式代理（供 cron 调用）"
     echo "V2bX update       - 更新 V2bX"
     echo "V2bX update x.x.x - 安装 V2bX 指定版本"
     echo "V2bX install      - 安装 V2bX"
@@ -984,11 +1725,12 @@ show_menu() {
   ${green}14.${plain} 升级 V2bX 维护脚本
   ${green}15.${plain} 生成 V2bX 配置文件
   ${green}16.${plain} 放行 VPS 的所有网络端口
-  ${green}17.${plain} 退出脚本
+  ${green}17.${plain} singbox 链式代理
+  ${green}18.${plain} 退出脚本
  "
  #后续更新可加入上方字符串中
     show_status
-    echo && read -rp "请输入选择 [0-17]: " num
+    echo && read -rp "请输入选择 [0-18]: " num
 
     case "${num}" in
         0) config ;;
@@ -1008,8 +1750,9 @@ show_menu() {
         14) update_shell ;;
         15) generate_config_file ;;
         16) open_ports ;;
-        17) exit ;;
-        *) echo -e "${red}请输入正确的数字 [0-16]${plain}" ;;
+        17) check_install && chain_menu ;;
+        18) exit ;;
+        *) echo -e "${red}请输入正确的数字 [0-18]${plain}" ;;
     esac
 }
 
@@ -1030,6 +1773,8 @@ if [[ $# > 0 ]]; then
         "uninstall") check_install 0 && uninstall 0 ;;
         "x25519") check_install 0 && generate_x25519_key 0 ;;
         "version") check_install 0 && show_V2bX_version 0 ;;
+        "chain") check_install 0 && chain_menu ;;
+        "chain-sync") chain_sync; exit $? ;;
         "update_shell") update_shell ;;
         *) show_usage
     esac
