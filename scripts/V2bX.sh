@@ -1024,6 +1024,8 @@ UDP_TAG = "chain-udp"
 PROBE_URL = "http://cp.cloudflare.com/generate_204"
 PROBE_INTERVAL = "3m"
 IDLE_TIMEOUT = "30m"
+# 域名出站用的解析器标签，由 pick_resolver() 从现有 dns.servers 里取，空则不写该字段
+RESOLVER_TAG = None
 
 LINE_RE = re.compile(
     r"^(?:(?P<scheme>[A-Za-z][A-Za-z0-9+.\-]*)://)?"
@@ -1369,9 +1371,9 @@ def _item(scheme, host, port, outbound, udp=False, cred=""):
     host, port = check_host_port(host, port)
     outbound["server"] = host
     outbound["server_port"] = port
-    # 域名出站必须显式指定解析器，否则 sing-box 无法解析 server 域名
-    if not is_ip_literal(host):
-        outbound["domain_resolver"] = "local"
+    # 域名出站需显式指定解析器；标签取自现有 dns.servers，取不到就不写（走 sing-box 默认）
+    if RESOLVER_TAG and not is_ip_literal(host):
+        outbound["domain_resolver"] = RESOLVER_TAG
     udp = bool(udp)
     if outbound.get("network") == ["tcp"]:
         udp = False
@@ -1892,6 +1894,31 @@ def load_config(path):
     return data
 
 
+def pick_resolver(config):
+    """从现有 dns.servers 里选一个真实存在的 tag 供域名出站使用。
+
+    优先 local 类型（系统解析），否则取第一个带 tag 的 server；都没有则返回 None。
+    """
+    dns = config.get("dns")
+    if not isinstance(dns, dict):
+        return None
+    servers = dns.get("servers")
+    if not isinstance(servers, list):
+        return None
+    first_tag = None
+    for server in servers:
+        if not isinstance(server, dict):
+            continue
+        tag = server.get("tag")
+        if not tag:
+            continue
+        if first_tag is None:
+            first_tag = tag
+        if server.get("type") == "local" or server.get("address") == "local":
+            return tag
+    return first_tag
+
+
 def write_config(config, path):
     text = json.dumps(config, ensure_ascii=False, indent=2) + "\n"
     with open(path, "w", encoding="utf-8", newline="\n") as handle:
@@ -1899,9 +1926,12 @@ def write_config(config, path):
 
 
 def cmd_apply(args):
+    global RESOLVER_TAG
     if not args.input or not args.output:
         print("ERROR=apply 需要 --input 和 --output")
         return 2
+    config = load_config(args.file)
+    RESOLVER_TAG = pick_resolver(config)
     with open(args.input, "r", encoding="utf-8-sig", errors="replace") as handle:
         lines = handle.read().splitlines()
     items, skipped, errors = collect(lines)
@@ -1915,7 +1945,6 @@ def cmd_apply(args):
         clean, sub = sanitize(outbound)
         cleaned.append(clean)
         dropped.extend(sub)
-    config = load_config(args.file)
     merge(config, cleaned, rules)
     write_config(config, args.output)
 

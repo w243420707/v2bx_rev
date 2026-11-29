@@ -38,6 +38,19 @@ bash <(curl -Ls https://raw.githubusercontent.com/w243420707/v2bx_rev/main/scrip
 
 ## Changelog
 
+### v0.3.1 (2026-11-29)
+
+* 修复 v0.3.0 导致 V2bX 启动失败的问题：域名出站曾被硬编码为 `domain_resolver: "local"`，而服务端 `sing_origin.json` 的 `dns.servers` 里没有 `local` 这个标签，sing-box 直接报 `domain resolver not found: local` 并退出。
+* 现在每次同步会从你现有的 `dns.servers` 里自动挑一个真实存在的标签来用（优先 `local` 类型，否则取第一个带 `tag` 的）；配置里没有 DNS 段时不写该字段，交给 sing-box 用默认解析器。
+* 以后你换了 DNS 配置也不用改脚本，它会自己跟上。
+* 升级：`V2bX update_shell`（或菜单 14），不需要重装二进制。
+
+**已在 v0.3.0 出问题的机器，先执行这条救活：**
+
+```bash
+sed -i 's/"domain_resolver": "local"/"domain_resolver": "cf"/g' /etc/V2bX/sing_origin.json && V2bX restart
+```
+
 ### v0.3.0 (2026-11-29)
 
 * 链式代理（菜单 17）升级为**全协议解析**：除原有 http / https / socks4 / socks4a / socks5 与裸 `ip:port` 外，新增识别 vmess / vless / ss / trojan / hysteria2（含 `hy2` 别名）/ tuic / anytls 分享链接，并支持整段 base64 订阅与混排文本。共 13 类协议。
